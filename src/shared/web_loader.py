@@ -40,6 +40,15 @@ DOWNLOADS_AT_ONCE = 8
 # Links to these are files, not pages
 NOT_A_PAGE = re.compile(r"\.(png|jpe?g|gif|svg|webp|ico|pdf|zip|css|js|json|xml|webmanifest|mp4|mp3)$", re.I)
 
+# Parts of the site the bot never reads: the page itself and everything under it.
+# The blog is left out on purpose (decided 2026-11-22): the bot answers from the main pages only.
+SKIP_SECTIONS = ("/blog",)
+
+
+def _skipped(url):
+    path = urlparse(url).path.rstrip("/")
+    return any(path == s or path.startswith(s + "/") for s in SKIP_SECTIONS)
+
 
 def read_link_list(list_file):
     """[(company or None, url), ...] from websites.txt. Blank lines and # comments are skipped."""
@@ -134,7 +143,7 @@ def find_all_pages(home_url, cache_dir, fresh=False):
     home = _normal(home_url)
     saved_list = _saved(home, cache_dir, ".pages.txt")
     if not fresh and _is_fresh(saved_list):
-        return saved_list.read_text(encoding="utf-8").split()
+        return [u for u in saved_list.read_text(encoding="utf-8").split() if not _skipped(u)]
 
     try:
         pages = [_normal(u) for u in sitemap_search(home) if _site(u) == _site(home)]
@@ -154,13 +163,13 @@ def find_all_pages(home_url, cache_dir, fresh=False):
         pages = _follow_links(home, cache_dir)
         how = "following the site's links"
     pages = list(dict.fromkeys([home] + pages))  # home page first, no doubles
-    pages = [u for u in pages if not NOT_A_PAGE.search(urlparse(u).path)][:MAX_PAGES]
+    pages = [u for u in pages if not NOT_A_PAGE.search(urlparse(u).path) and not _skipped(u)][:MAX_PAGES]
 
     if len(pages) > 1:
         saved_list.parent.mkdir(parents=True, exist_ok=True)
         saved_list.write_text("\n".join(pages), encoding="utf-8")
     elif saved_list.exists():  # nothing found now (no internet?): use the old list
-        pages = saved_list.read_text(encoding="utf-8").split()
+        pages = [u for u in saved_list.read_text(encoding="utf-8").split() if not _skipped(u)]
     print(f"{home}: found {len(pages)} pages ({how})")
     return pages
 
