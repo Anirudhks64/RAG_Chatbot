@@ -19,8 +19,8 @@
   h2 { font-size: 17px; margin: 0 0 12px; }
   p.sub { color: var(--muted); margin: 0 0 20px; }
   label { display: block; font-weight: 600; margin-bottom: 6px; }
-  input[type=password] { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
-  input[type=password]:focus { outline: 2px solid var(--accent); border-color: transparent; }
+  input[type=password], input[type=email] { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  input[type=password]:focus, input[type=email]:focus { outline: 2px solid var(--accent); border-color: transparent; }
   button { font: inherit; border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer; background: var(--accent); color: #fff; font-weight: 600; }
   button:hover { background: var(--accent-dark); }
   button:disabled { opacity: .5; cursor: default; }
@@ -59,8 +59,10 @@
     <h1>Chatbot documents</h1>
     <p class="sub">Log in to upload documents the chatbot answers from.</p>
     <form id="loginForm">
-      <label for="password">Password</label>
-      <input id="password" type="password" autocomplete="current-password" required autofocus>
+      <label for="email">Email</label>
+      <input id="email" type="email" autocomplete="username" required autofocus>
+      <label for="password" style="margin-top:14px">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
       <button id="loginBtn" type="submit">Log in</button>
       <div id="loginMsg" class="msg bad"></div>
     </form>
@@ -73,7 +75,8 @@
         <h1>Chatbot documents</h1>
         <p class="sub" style="margin:0">The chatbot answers from these files and the website.</p>
       </div>
-      <button class="plain" id="logoutBtn">Log out</button>
+      <div style="text-align:right"><div id="who" style="color:var(--muted);font-size:13px"></div>
+        <button class="plain" id="logoutBtn">Log out</button></div>
     </div>
 
     <section class="card">
@@ -121,7 +124,7 @@ function showLogin() {
   clearTimeout(pollTimer);
   $("mainView").hidden = true;
   $("loginView").hidden = false;
-  $("password").focus();
+  $("email").focus();
 }
 
 function showMain() {
@@ -139,7 +142,8 @@ async function loadFiles() {
   clearTimeout(pollTimer);
   const body = $("files");
   try {
-    const { files } = await api("/admin/files");
+    const { files, email } = await api("/admin/files");
+    $("who").textContent = email ? "Logged in as " + email : "";
     hide($("filesMsg"));
     body.innerHTML = "";
     if (!files.length) {
@@ -209,7 +213,7 @@ $("loginForm").onsubmit = async e => {
   $("loginBtn").disabled = true;
   hide($("loginMsg"));
   try {
-    await api("/admin/login", { method: "POST", body: JSON.stringify({ password: $("password").value }) });
+    await api("/admin/login", { method: "POST", body: JSON.stringify({ email: $("email").value, password: $("password").value }) });
     $("password").value = "";
     showMain();
   } catch (err) {

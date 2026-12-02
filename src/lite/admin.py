@@ -1,19 +1,20 @@
 """
-The /admin page: log in with one password, upload documents, see and delete them.
+The /admin page: log in with an email and password, upload documents, see and delete them.
 
 An upload is committed to data/uploads/ in the GitHub repo (GitHub API, no git needed).
 Render sees the new commit and rebuilds (3-5 minutes); the new server reads data/uploads/
 at start (doc_loader.py), so the bot then answers from the document.
 
 Needs 3 environment variables (Render: Environment; on the Mac: .env):
-    ADMIN_PASSWORD  the password for the page
+    ADMIN_USER      the one email that may log in, e.g. you@company.com
+    ADMIN_PASSWORD  its password
     GITHUB_TOKEN    fine-grained token, this repo only, Contents: Read and write
     GITHUB_REPO     owner/repo, e.g. Anirudhks64/RAG_Chatbot
-Without ADMIN_PASSWORD the page is switched off.
+Without ADMIN_USER and ADMIN_PASSWORD the page is switched off.
 
-Login: the password is compared on the server; the browser gets a signed cookie for
-12 hours (it does not contain the password). 5 wrong tries -> blocked for 15 minutes.
-Changing ADMIN_PASSWORD logs everyone out.
+Login: email and password are checked on the server; the browser gets a signed cookie for
+12 hours (it holds the email, not the password). 5 wrong tries -> blocked for 15 minutes.
+Changing ADMIN_USER or ADMIN_PASSWORD logs everyone out. Each commit message says who uploaded or deleted.
 """
 import base64
 import hashlib
@@ -38,7 +39,10 @@ from pydantic import BaseModel
 from doc_loader import ALLOWED_TYPES
 
 load_dotenv(dotenv_path=".env")  # on the Mac; on Render the variables come from its Environment page
+ADMIN_USER = os.getenv("ADMIN_USER", "").strip().lower()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+# Who may log in: {email: password}. One user for now; empty = page switched off.
+ADMIN_USERS = {ADMIN_USER: ADMIN_PASSWORD} if ADMIN_USER and ADMIN_PASSWORD else {}
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 GITHUB_REPO = os.getenv("GITHUB_REPO", "")
 UPLOADS_PATH = "data/uploads"   # folder in the repo (and on the server, relative to the project folder)
@@ -56,23 +60,32 @@ router = APIRouter()
 # ---------- login ----------
 
 def _cookie_key() -> bytes:
-    return hashlib.sha256(b"admin-cookie:" + ADMIN_PASSWORD.encode()).digest()
+    return hashlib.sha256(b"admin-cookie:" + f"{ADMIN_USER}:{ADMIN_PASSWORD}".encode()).digest()
 
 
 def _sign(text: str) -> str:
     return hmac.new(_cookie_key(), text.encode(), hashlib.sha256).hexdigest()
 
 
-def _logged_in(request: Request) -> bool:
-    value = request.cookies.get(COOKIE, "")
-    expiry, _, signature = value.partition(".")
-    return (bool(ADMIN_PASSWORD) and expiry.isdigit() and int(expiry) > time.time()
-            and hmac.compare_digest(signature, _sign(expiry)))
+def _logged_in_as(request: Request) -> str | None:
+    """The email of the logged-in user, or None. Cookie: '<expiry>.<email in base64>.<signature>'."""
+    expiry, _, rest = request.cookies.get(COOKIE, "").partition(".")
+    email_b64, _, signature = rest.partition(".")
+    if not (ADMIN_USERS and expiry.isdigit() and int(expiry) > time.time()
+            and hmac.compare_digest(signature, _sign(f"{expiry}.{email_b64}"))):
+        return None
+    try:
+        email = base64.urlsafe_b64decode(email_b64.encode()).decode()
+    except ValueError:
+        return None
+    return email if email in ADMIN_USERS else None
 
 
-def _require_login(request: Request):
-    if not _logged_in(request):
+def _require_login(request: Request) -> str:
+    email = _logged_in_as(request)
+    if not email:
         raise HTTPException(status_code=401, detail="Please log in again.")
+    return email
 
 
 failed = {}  # visitor -> (wrong tries, blocked until)
@@ -85,6 +98,7 @@ def _visitor(request: Request) -> str:
 
 
 class Login(BaseModel):
+    email: str
     password: str
 
 
@@ -95,24 +109,28 @@ async def admin_page():
 
 @router.post("/admin/login", include_in_schema=False)
 async def login(body: Login, request: Request):
-    if not ADMIN_PASSWORD:
-        raise HTTPException(status_code=503, detail="The admin page is switched off (no ADMIN_PASSWORD set).")
+    if not ADMIN_USERS:
+        raise HTTPException(status_code=503, detail="The admin page is switched off (ADMIN_USER or ADMIN_PASSWORD is not set).")
     who = _visitor(request)
     with failed_lock:
         tries, blocked_until = failed.get(who, (0, 0))
         if blocked_until > time.time():
             minutes = int((blocked_until - time.time()) // 60) + 1
             raise HTTPException(status_code=429, detail=f"Too many wrong tries. Try again in {minutes} minutes.")
-        if not hmac.compare_digest(body.password.encode(), ADMIN_PASSWORD.encode()):
+        email = body.email.strip().lower()
+        # Unknown email: compare with a dummy anyway, so the reply takes the same time
+        right = ADMIN_USERS.get(email, "\x00no-such-user")
+        if not (hmac.compare_digest(body.password.encode(), right.encode()) and email in ADMIN_USERS):
             tries += 1
             failed[who] = (0, time.time() + BLOCK_MINUTES * 60) if tries >= MAX_TRIES else (tries, 0)
-            raise HTTPException(status_code=401, detail="Wrong password.")
+            raise HTTPException(status_code=401, detail="Wrong email or password.")
         failed.pop(who, None)
 
     expiry = str(int(time.time() + LOGIN_HOURS * 3600))
-    response = JSONResponse({"ok": True})
+    email_b64 = base64.urlsafe_b64encode(email.encode()).decode()
+    response = JSONResponse({"ok": True, "email": email})
     https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
-    response.set_cookie(COOKIE, f"{expiry}.{_sign(expiry)}", max_age=LOGIN_HOURS * 3600,
+    response.set_cookie(COOKIE, f"{expiry}.{email_b64}.{_sign(f'{expiry}.{email_b64}')}", max_age=LOGIN_HOURS * 3600,
                         httponly=True, secure=https, samesite="strict", path="/admin")
     return response
 
@@ -181,7 +199,7 @@ def _safe_name(name: str) -> str:
 async def list_files(request: Request):
     """Every uploaded file with its state: Live (the bot reads it), Updating (committed, Render
     is rebuilding) or Being removed (deleted on GitHub, still in the running bot)."""
-    _require_login(request)
+    email = _require_login(request)
     on_github = _repo_files()
     here = {p.name: p.stat().st_size for p in Path(UPLOADS_PATH).glob("*") if p.is_file()} \
         if Path(UPLOADS_PATH).exists() else {}
@@ -190,7 +208,7 @@ async def list_files(request: Request):
     github_names = {f["name"] for f in on_github}
     files += [{"name": n, "size": s, "status": "removing"} for n, s in here.items()
               if n not in github_names and n.lower().endswith(ALLOWED_TYPES)]
-    return {"files": sorted(files, key=lambda f: f["name"].lower()), "repo": GITHUB_REPO}
+    return {"files": sorted(files, key=lambda f: f["name"].lower()), "repo": GITHUB_REPO, "email": email}
 
 
 class Upload(BaseModel):
@@ -200,7 +218,7 @@ class Upload(BaseModel):
 
 @router.post("/admin/upload", include_in_schema=False)
 async def upload(body: Upload, request: Request):
-    _require_login(request)
+    email = _require_login(request)
     name = _safe_name(body.name)
     if len(body.content) > (MAX_FILE_MB * 1024 * 1024) * 4 // 3 + 4:
         raise HTTPException(status_code=400, detail=f"The file is too big (max {MAX_FILE_MB} MB).")
@@ -213,23 +231,23 @@ async def upload(body: Upload, request: Request):
 
     # Same name already there: replace it (GitHub needs the old version's id for that)
     old = next((f for f in _repo_files() if f["name"] == name), None)
-    commit = {"message": f"{'Replace' if old else 'Upload'} document {name} (admin page)",
+    commit = {"message": f"{'Replace' if old else 'Upload'} document {name} (admin page, by {email})",
               "content": base64.b64encode(data).decode()}
     if old:
         commit["sha"] = old["sha"]
     _github("PUT", f"{UPLOADS_PATH}/{name}", commit)
-    print(f"Admin: committed {name} ({len(data)} bytes) to {GITHUB_REPO}")
+    print(f"Admin: {email} committed {name} ({len(data)} bytes) to {GITHUB_REPO}")
     return {"ok": True, "name": name, "replaced": bool(old)}
 
 
 @router.delete("/admin/files/{name}", include_in_schema=False)
 async def delete_file(name: str, request: Request):
-    _require_login(request)
+    email = _require_login(request)
     name = _safe_name(name)
     old = next((f for f in _repo_files() if f["name"] == name), None)
     if not old:
         raise HTTPException(status_code=404, detail="That file is not in the repo (already deleted?).")
     _github("DELETE", f"{UPLOADS_PATH}/{name}",
-            {"message": f"Delete document {name} (admin page)", "sha": old["sha"]})
-    print(f"Admin: deleted {name} from {GITHUB_REPO}")
+            {"message": f"Delete document {name} (admin page, by {email})", "sha": old["sha"]})
+    print(f"Admin: {email} deleted {name} from {GITHUB_REPO}")
     return {"ok": True}
