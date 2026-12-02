@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "shared"))
 
 
 from web_loader import load_websites
+from doc_loader import load_uploaded_files
 from search import LiteEmbedder, LiteRetriever
 from groq_LLM_integration import build_context, stream_answer
 from groq_LLM_integration import prepare_question, same_question, checked_translation, TranslationFailed
@@ -26,6 +27,10 @@ from answer_cache import AnswerCache
 USE_PDFS = False
 USE_WEBSITES = True
 WEBSITES_FILE = "data/websites.txt"
+# Files uploaded on the /admin page (admin.py commits them to this folder in the GitHub repo)
+USE_UPLOADS = True
+UPLOADS_DIR = "data/uploads"
+UPLOADS_COMPANY = "transaccelors"  # uploads belong to this business (the search keeps its own files)
 
 chunks = []
 if USE_PDFS:
@@ -33,8 +38,10 @@ if USE_PDFS:
     chunks += load_pdf_files(list(Path("data").glob("**/*.pdf")), chunk_size=500, chunk_overlap=100)
 if USE_WEBSITES:
     chunks += load_websites(WEBSITES_FILE, chunk_size=500, chunk_overlap=100)
+if USE_UPLOADS:
+    chunks += load_uploaded_files(UPLOADS_DIR, UPLOADS_COMPANY, chunk_size=500, chunk_overlap=100)
 if not chunks:
-    raise RuntimeError("Nothing to read: put links in data/websites.txt")
+    raise RuntimeError("Nothing to read: put links in data/websites.txt or upload documents")
 
 embedder = LiteEmbedder()
 rag_retriever = LiteRetriever(chunks, embedder)
@@ -74,6 +81,8 @@ def refresh_from_website(reason: str) -> str:
         if USE_PDFS:
             new_chunks = load_pdf_files(list(Path("data").glob("**/*.pdf")), chunk_size=500,
                                         chunk_overlap=100) + new_chunks
+        if USE_UPLOADS:
+            new_chunks += load_uploaded_files(UPLOADS_DIR, UPLOADS_COMPANY, chunk_size=500, chunk_overlap=100)
         if not new_chunks:
             return "nothing could be read, kept the current version"
         if _text_fingerprint(c.page_content for c in new_chunks) == _text_fingerprint(rag_retriever.texts):

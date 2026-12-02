@@ -12,6 +12,7 @@ Endpoints:
                        (the session id is in the X-Session-Id response header)
     GET  /health       {"status": "ok"} once the documents and models are loaded
     GET  /refresh?key= re-reads the website now (key = the REFRESH_KEY secret)
+    GET  /admin        page to upload documents (password = ADMIN_PASSWORD), see admin.py
 
 session_id: leave it out on the first question; the reply gives you one. Send it back with
 the next questions so follow-ups ("and how much does it cost?") are understood.
@@ -31,11 +32,14 @@ from pydantic import BaseModel
 
 # Loads the website text, the search models and the answer cache (takes a minute)
 from pipeline import answer_pieces, refresh_from_website, start_website_watcher
+# The /admin page: upload documents (committed to GitHub, then Render rebuilds)
+from admin import router as admin_router
 
 MAX_QUESTION_CHARS = 2000  # longer questions are refused (protects the Groq limits)
 MAX_SESSIONS = 1000        # oldest chats are forgotten after this
 
 app = FastAPI(title="TransAccelors chatbot API (lite)")
+app.include_router(admin_router)
 
 # Which websites may call the API from a browser. "*" = any website (fine while testing).
 # Later set ALLOWED_ORIGINS, e.g. "https://transaccelors.com,https://www.transaccelors.com"
